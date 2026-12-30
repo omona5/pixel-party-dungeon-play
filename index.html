@@ -199,6 +199,8 @@ class Arena {
       const jump = timing.frame_ms.jump
       this.takeoff = jump[0]+jump[1]
       this.landing = jump.slice(0,6).reduce((a,b)=>a+b)
+      const firstContact = timing.attack_contact_frames_1based[0]
+      this.windup = timing.frame_ms.attack.slice(0,firstContact-1).reduce((a,b)=>a+b,0)
     }
     this.reset()
   }
@@ -212,6 +214,11 @@ class Arena {
   }
   nearest() {
     return this.enemies.filter(s=>s.hp>0).sort((a,b)=>distance(a,this.hero)-distance(b,this.hero))[0]
+  }
+  attackProgress(s) {
+    if (s.motion!=='attack') return null
+    if (s.age<this.windup) return s.age/this.windup
+    return this.timing.attack_contact_frames_1based.includes(this.frame(s)+1) ? 1 : null
   }
   frame(s) {
     const times = this.timing.frame_ms[s.motion]
@@ -272,7 +279,7 @@ class Arena {
     const times = this.timing.frame_ms[s.motion]
     const duration = times.reduce((a,b)=>a+b)
     if (s.motion==='attack') {
-      if (!s.connected && this.timing.attack_contact_frames_1based.includes(this.frame(s)+1)
+      if (!s.connected && this.attackProgress(s)===1
           && distance(s,this.hero)<=attackRadius && this.hero.action!=='roll' && !this.hurt) {
         this.hp = Math.max(0,this.hp-10)
         this.hurt = 300
@@ -401,13 +408,22 @@ async function play() {
     ctx.setTransform(1,0,0,1,-Math.round(clamp(x+Math.max(0,145-Math.floor(w/2))*clamp((x-384)/175,-1,1)-Math.floor(w/2),0,768-w)),-clamp(y-Math.floor(h/2),0,480-h))
     ctx.drawImage(map,0,0)
     for (const s of arena.enemies) {
-      if (s.motion!=='attack' || arena.frame(s)>4) continue
+      const progress = arena.attackProgress(s)
+      if (progress===null) continue
+      const cx = Math.round(s.x), cy = Math.round(s.y)
       ctx.beginPath()
-      ctx.arc(Math.round(s.x),Math.round(s.y),attackRadius,0,Math.PI*2)
-      ctx.fillStyle=arena.frame(s)<3?'#f4543326':'#ff412f55'
+      ctx.arc(cx,cy,attackRadius,0,Math.PI*2)
+      ctx.fillStyle='#9e251d26'
       ctx.fill()
-      ctx.lineWidth=1
-      ctx.strokeStyle='#b43126'
+      ctx.lineWidth=1.5
+      ctx.strokeStyle='#aa251e'
+      ctx.stroke()
+      ctx.beginPath()
+      ctx.arc(cx,cy,attackRadius*progress,0,Math.PI*2)
+      ctx.fillStyle=progress===1?'#ff34288c':'#ff52246b'
+      ctx.fill()
+      ctx.strokeStyle=progress===1?'#fff6ca':'#ffdf83'
+      ctx.lineWidth=progress===1?2:1
       ctx.stroke()
     }
     function shadow(x,y,r) {
@@ -433,7 +449,7 @@ async function play() {
       ctx.drawImage(jelly,frame*cw,order.indexOf(s.motion)*ch,cw,ch,sx-ax+shake,sy-ay,cw,ch)
       if (!s.hp) return
       bar(sx-13,sy-37,24,s.hp/100,'#ff7565')
-      if (s.motion==='attack') {
+      if (arena.attackProgress(s)!==null) {
         ctx.font='bold 10px sans-serif'
         ctx.textAlign='center'
         ctx.fillStyle='#232331'
