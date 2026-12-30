@@ -61,17 +61,26 @@ class Stick {
     this.dx = x - this.x
     this.dy = y - this.y
     this.radius = Math.hypot(this.dx, this.dy)
+    // Keep the stick within thumb reach even after a long drag.
+    if (this.radius>52) {
+      this.dx *= 52/this.radius
+      this.dy *= 52/this.radius
+      this.x = x-this.dx
+      this.y = y-this.dy
+      this.radius = 52
+    }
     this.max = Math.max(this.max, this.radius)
     this.samples.push({x, y, time})
     while (time - this.samples[0].time > 120) this.samples.shift()
   }
   release(x, y, time) {
     this.move(x, y, time)
-    if (this.max < 10 && time - this.start <= 260) return {name:'slash'}
+    if (this.max < 12 && time - this.start <= 260) return {name:'slash'}
     // Also allow a flick at the end of a sustained drag.
     const first = this.samples[0]
     const dx = x - first.x, dy = y - first.y
-    if (Math.hypot(dx, dy) >= Math.max(32, (time - first.time) * 0.5))
+    const quick = time-this.start<=190
+    if (Math.hypot(dx, dy) >= Math.max(quick?30:44, (time - first.time) * (quick?0.45:0.75)))
       return {name:'roll', angle:Math.atan2(dy, dx)}
   }
 }
@@ -102,8 +111,10 @@ class Knight {
   }
   start(command, target) {
     if (!command) return
-    if (this.busy) {
-      if ((this.action === 'slash' && this.elapsed >= 350) || this.duration - this.elapsed <= 180) this.pending = command
+    if (this.action==='slash' && command.name==='roll') {
+      this.pending = null
+    } else if (this.busy) {
+      if (this.action==='slash' || this.duration-this.elapsed<=300) this.pending = command
       return
     }
     this.approach = 0
@@ -124,15 +135,15 @@ class Knight {
   update(dt, stick, target) {
     if (!this.busy) {
       const r = stick ? stick.radius : 0
-      const next = r < 10 ? 'idle' : r < 48 ? 'walk' : 'run'
+      const next = r < 12 ? 'idle' : r < (this.action==='run'?30:36) ? 'walk' : 'run'
       if (next !== this.action) this.setAction(next)
-      if (r >= 10) {
+      if (r >= 12) {
         this.angle = Math.atan2(stick.dy, stick.dx)
-        this.advance(dt * (next === 'run' ? 0.092 : 0.046))
+        this.advance(dt * (0.046 + 0.06*clamp((r-12)/30,0,1)))
       }
     }
     const before = this.elapsed
-    this.elapsed += this.action === 'slash' ? dt * slashSpeed : dt
+    this.elapsed += dt * (this.action==='slash' ? slashSpeed : this.action==='roll' ? 1.5 : 1)
     if (this.action === 'roll') {
       const progress = t => 0.5 - Math.cos(Math.PI*clamp(t/this.duration,0,1))/2
       this.advance(64 * (progress(this.elapsed)-progress(before)))
@@ -140,9 +151,12 @@ class Knight {
     if (this.action === 'slash' && target) {
       const impact = this.impact
       // One short step per swing, completed before testing the blade's reach.
-      if (this.approach && before < impact) {
+      if (before < impact) {
+        const dx = target.x-this.x, dy = target.y-this.y
+        const gap = Math.hypot(dx,dy)
+        if (gap>0) this.angle = Math.atan2(dy,dx)
         const progress = t => 1 - (1-Math.min(t/impact,1))**2
-        this.advance(this.approach * (progress(this.elapsed)-progress(before)))
+        this.advance(Math.min(Math.max(0,gap-24),this.approach * (progress(this.elapsed)-progress(before))))
       }
       const dx = target.x-this.x, dy = target.y-this.y
       const distance = Math.hypot(dx,dy)
@@ -166,8 +180,8 @@ if (typeof module !== 'undefined') module.exports = {Stick, Knight, direction}
 
 'use strict'
 
-function slime(x,y) {
-  return {x,y,hp:100,motion:'jump',age:0,stun:0,cooldown:1450,
+function slime(x,y,side) {
+  return {x,y,side,hp:100,motion:'jump',age:0,stun:0,cooldown:side>0?1450:900,
     knockback:0,vx:0,vy:0,shake:0,label:'',labelTime:0}
 }
 function pose(s,motion) {
@@ -175,17 +189,23 @@ function pose(s,motion) {
   s.age = 0
 }
 function distance(a,b) { return Math.hypot(a.x-b.x,a.y-b.y) }
+const attackRadius = 38
 
 class Arena {
   constructor(hero,timing) {
     this.hero = hero
     this.timing = timing
+    if (timing) {
+      const jump = timing.frame_ms.jump
+      this.takeoff = jump[0]+jump[1]
+      this.landing = jump.slice(0,6).reduce((a,b)=>a+b)
+    }
     this.reset()
   }
   reset() {
-    Object.assign(this.hero,{x:565,y:244,angle:0,hits:0,pending:null})
+    Object.assign(this.hero,{x:384,y:244,angle:0,hits:0,pending:null})
     this.hero.setAction('idle')
-    this.enemies = this.timing ? [slime(589,244),slime(638,244)] : []
+    this.enemies = this.timing ? [slime(449,218,-1),slime(320,310,1)] : []
     this.stop = this.hurt = this.respawn = 0
     this.hp = 100
     this.effects = []
@@ -216,18 +236,27 @@ class Arena {
     s.vy = Math.sin(angle)*0.035
     s.knockback = 80
   }
-  move(s,dt) {
-    const ms = Math.min(dt,s.knockback)
-    s.knockback -= ms
-    const y = Math.max(103,Math.min(384,s.y+s.vy*ms))
+  move(s,dx,dy) {
+    const y = Math.max(103,Math.min(384,s.y+dy))
     const edge = 88+Math.max(0,162-y,y-323)
-    const x = Math.max(edge,Math.min(768-edge,s.x+s.vx*ms))
-    if (this.enemies.some(other=>other!==s && other.hp && Math.hypot(other.x-x,other.y-y)<24)) {
-      s.knockback = 0
-      return
-    }
+    const x = Math.max(edge,Math.min(768-edge,s.x+dx))
+    if (this.enemies.some(other=>other!==s && other.hp && Math.hypot(other.x-x,other.y-y)<24)) return false
     s.x=x
     s.y=y
+    return true
+  }
+  hop(s,dt) {
+    const before = s.age-dt
+    if (before < this.takeoff && s.age >= this.takeoff) {
+      // Commit to a landing point so the player can dodge after takeoff.
+      s.heading = Math.atan2(this.hero.y-s.y,this.hero.x-s.x)
+      s.stride = Math.min(34,Math.max(0,distance(s,this.hero)-26))
+    }
+    const air = Math.min(s.age,this.landing)-Math.max(before,this.takeoff)
+    if (air<=0 || !s.stride || distance(s,this.hero)<=23) return
+    const step = s.stride*air/(this.landing-this.takeoff)
+    const go = angle=>this.move(s,Math.cos(angle)*step,Math.sin(angle)*step)
+    if (!go(s.heading) && !go(s.heading+s.side*Math.PI/2)) go(s.heading-s.side*Math.PI/2)
   }
   tickEnemy(s,dt) {
     s.age += dt
@@ -235,24 +264,31 @@ class Arena {
     if (!s.hp) return
     s.stun = Math.max(0,s.stun-dt)
     s.cooldown = Math.max(0,s.cooldown-dt)
-    if (s.knockback) this.move(s,dt)
+    if (s.knockback) {
+      const ms = Math.min(dt,s.knockback)
+      s.knockback = this.move(s,s.vx*ms,s.vy*ms) ? s.knockback-ms : 0
+    }
     if (s.stun) return
     const times = this.timing.frame_ms[s.motion]
     const duration = times.reduce((a,b)=>a+b)
     if (s.motion==='attack') {
       if (!s.connected && this.timing.attack_contact_frames_1based.includes(this.frame(s)+1)
-          && distance(s,this.hero)<=38 && this.hero.action!=='roll' && !this.hurt) {
+          && distance(s,this.hero)<=attackRadius && this.hero.action!=='roll' && !this.hurt) {
         this.hp = Math.max(0,this.hp-10)
         this.hurt = 300
         this.stop = 45
         s.connected = true
       }
       if (s.age>=duration) { pose(s,'jump'); s.cooldown=1350 }
-    } else if (!s.cooldown && distance(s,this.hero)<=38) {
-      pose(s,'attack')
-      s.connected = false
-    } else if (s.motion==='hit') pose(s,'jump')
-    else s.age %= duration
+    } else {
+      if (s.motion==='jump') this.hop(s,dt)
+      const grounded = s.motion==='hit' || s.age<this.takeoff || s.age>=this.landing
+      if (grounded && !s.cooldown && distance(s,this.hero)<=attackRadius) {
+        pose(s,'attack')
+        s.connected = false
+      } else if (s.motion==='hit') pose(s,'jump')
+      else s.age %= duration
+    }
   }
   update(dt,stick) {
     while (dt>0) {
@@ -302,19 +338,18 @@ function clearInput() {
 function move(e) {
   if (pointer !== e.pointerId) return
   stick.move(e.clientX,e.clientY,e.timeStamp)
-  const k = Math.min(1,52/(stick.radius || 1))
-  pad.style.setProperty('--x',stick.dx*k+'px')
-  pad.style.setProperty('--y',stick.dy*k+'px')
+  pad.style.left = stick.x+'px'
+  pad.style.top = stick.y+'px'
+  pad.style.setProperty('--x',stick.dx+'px')
+  pad.style.setProperty('--y',stick.dy+'px')
   pad.style.setProperty('--angle',Math.atan2(stick.dy,stick.dx)+'rad')
-  pad.style.setProperty('--len',stick.radius*k+'px')
+  pad.style.setProperty('--len',stick.radius+'px')
 }
 canvas.onpointerdown = e => {
   if (stick || e.button !== 0) return
   canvas.setPointerCapture(e.pointerId)
   pointer = e.pointerId
   stick = new Stick(e.clientX,e.clientY,e.timeStamp)
-  pad.style.left = stick.x+'px'
-  pad.style.top = stick.y+'px'
   pad.hidden = false
   move(e)
 }
@@ -365,6 +400,16 @@ async function play() {
     const w = canvas.width, h = canvas.height
     ctx.setTransform(1,0,0,1,-Math.round(clamp(x+Math.max(0,145-Math.floor(w/2))*clamp((x-384)/175,-1,1)-Math.floor(w/2),0,768-w)),-clamp(y-Math.floor(h/2),0,480-h))
     ctx.drawImage(map,0,0)
+    for (const s of arena.enemies) {
+      if (s.motion!=='attack' || arena.frame(s)>4) continue
+      ctx.beginPath()
+      ctx.arc(Math.round(s.x),Math.round(s.y),attackRadius,0,Math.PI*2)
+      ctx.fillStyle=arena.frame(s)<3?'#f4543326':'#ff412f55'
+      ctx.fill()
+      ctx.lineWidth=1
+      ctx.strokeStyle='#b43126'
+      ctx.stroke()
+    }
     function shadow(x,y,r) {
       ctx.fillStyle = '#19351d66'
       ctx.beginPath()
