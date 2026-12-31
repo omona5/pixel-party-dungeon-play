@@ -196,7 +196,7 @@ if (typeof module !== 'undefined') module.exports = {Stick, Knight, direction}
 'use strict'
 
 function slime(x,y,side) {
-  return {x,y,side,hp:100,motion:'jump',age:0,stun:0,cooldown:side>0?1450:900,
+  return {x,y,side,radius:11,flash:0,hp:100,motion:'jump',age:0,stun:0,cooldown:side>0?1450:900,
     knockback:0,vx:0,vy:0,shake:0,label:'',labelTime:0}
 }
 function pose(s,motion) {
@@ -205,6 +205,7 @@ function pose(s,motion) {
 }
 function distance(a,b) { return Math.hypot(a.x-b.x,a.y-b.y) }
 const attackRadius = 38
+const flashMs = 100
 const rush = {windup:800, travel:240, recovery:260, length:128, width:32, range:108}
 
 function aimRush(s,hero) {
@@ -235,7 +236,7 @@ class Arena {
     this.reset()
   }
   reset() {
-    Object.assign(this.hero,{x:384,y:244,angle:0,hits:0,pending:null})
+    Object.assign(this.hero,{x:384,y:244,radius:7,flash:0,angle:0,hits:0,pending:null})
     this.hero.setAction('idle')
     this.enemies = this.timing ? [slime(449,218,-1),slime(320,310,1),
       {...slime(368,118,1),charger:true,cooldown:1750}] : []
@@ -264,6 +265,7 @@ class Arena {
     return index < 0 ? times.length-1 : index
   }
   strike(s,amount=10) {
+    s.flash = flashMs
     this.stop = s.shake = 44
     s.hp = Math.max(0,s.hp-amount)
     this.effects.push({x:s.x,y:s.y-18,age:0,amount})
@@ -286,12 +288,29 @@ class Arena {
     const y = Math.max(103,Math.min(384,s.y+dy))
     const edge = 88+Math.max(0,162-y,y-323)
     const x = Math.max(edge,Math.min(768-edge,s.x+dx))
-    // A rush can end beside another slime. Allow them to separate on the next hop.
-    if (this.enemies.some(other=>other!==s && other.hp &&
-        Math.hypot(other.x-x,other.y-y)<Math.min(24,distance(s,other)))) return false
     s.x=x
     s.y=y
-    return true
+  }
+  separate(dt) {
+    // Ground circles are smaller than the artwork. Resolve only the normal
+    // component so bodies remain free to slide along each other.
+    const bodies=this.enemies.filter(s=>s.hp && !(s.path && s.age>=rush.windup && s.age<rush.windup+rush.travel))
+    if (!this.rolling && this.hp) bodies.push(this.hero)
+    const weight=b=>b===this.hero ? 0.25 : b.path && b.age<rush.windup ? 0 : 1
+    for(let pass=0;pass<3;pass++) {
+      for(let i=0;i<bodies.length;i++) for(let j=i+1;j<bodies.length;j++) {
+        const a=bodies[i], b=bodies[j]
+        const d=distance(a,b), depth=a.radius+b.radius-d
+        if (depth<=0) continue
+        const wa=weight(a), wb=weight(b)
+        if (!wa && !wb) continue
+        const nx=d ? (b.x-a.x)/d : a.side
+        const ny=d ? (b.y-a.y)/d : 0
+        const shift=Math.min(depth,dt*0.09)/(wa+wb)
+        if (wa) this.move(a,-nx*shift*wa,-ny*shift*wa)
+        if (wb) this.move(b,nx*shift*wb,ny*shift*wb)
+      }
+    }
   }
   hop(s,dt) {
     const before = s.age-dt
@@ -303,11 +322,25 @@ class Arena {
     const air = Math.min(s.age,this.landing)-Math.max(before,this.takeoff)
     if (air<=0 || !s.stride || distance(s,this.hero)<=23) return
     const step = s.stride*air/(this.landing-this.takeoff)
-    const go = angle=>this.move(s,Math.cos(angle)*step,Math.sin(angle)*step)
-    if (!go(s.heading) && !go(s.heading+s.side*Math.PI/2)) go(s.heading-s.side*Math.PI/2)
+    const ux=Math.cos(s.heading), uy=Math.sin(s.heading)
+    let steer=0
+    for (const other of this.enemies) {
+      if (other===s || !other.hp) continue
+      const dx=other.x-s.x, dy=other.y-s.y
+      const ahead=dx*ux+dy*uy, across=dy*ux-dx*uy
+      const width=s.radius+other.radius
+      if (ahead>0 && ahead<width+10 && Math.abs(across)<width) {
+        const side=Math.abs(across)<1 ? s.side : -Math.sign(across)
+        steer+=side*(1-Math.abs(across)/width)
+      }
+    }
+    const angle=s.heading+Math.max(-1,Math.min(1,steer))
+    this.move(s,Math.cos(angle)*step,Math.sin(angle)*step)
   }
+  get rolling() { return this.hero.action==='roll' || this.rollStep }
   hitHero(s) {
-    if (s.connected || this.hero.action==='roll' || this.hurt) return
+    if (s.connected || this.rolling || this.hurt || !this.hp) return
+    this.hero.flash = flashMs
     this.hp = Math.max(0,this.hp-10)
     this.hurt = 300
     this.stop = 45
@@ -340,7 +373,8 @@ class Arena {
     s.cooldown = Math.max(0,s.cooldown-dt)
     if (s.knockback) {
       const ms = Math.min(dt,s.knockback)
-      s.knockback = this.move(s,s.vx*ms,s.vy*ms) ? s.knockback-ms : 0
+      this.move(s,s.vx*ms,s.vy*ms)
+      s.knockback-=ms
     }
     if (s.path) return this.tickRush(s,dt)
     const times = this.timing.frame_ms[s.motion]
@@ -365,25 +399,29 @@ class Arena {
   }
   update(dt,stick) {
     while (dt>0) {
+      const step=Math.min(dt,this.stop>0 ? this.stop : 10)
+      this.hero.flash=Math.max(0,this.hero.flash-step)
+      for (const s of this.enemies) s.flash=Math.max(0,s.flash-step)
+      dt-=step
       if (this.stop>0) {
-        const pause=Math.min(dt,this.stop)
-        for (const s of this.enemies) s.shake=Math.max(0,s.shake-pause)
-        dt-=pause
-        this.stop-=pause
+        for (const s of this.enemies) s.shake=Math.max(0,s.shake-step)
+        this.stop-=step
         continue
       }
-      const step=Math.min(10,dt)
-      dt-=step
       this.hurt=Math.max(0,this.hurt-step)
       for (const fx of this.effects) fx.age+=step
       this.effects=this.effects.filter(fx=>fx.age<460)
       const target=this.nearest(), before=this.hero.hits
+      // Preserve invulnerability for the last step even if it ends in idle.
+      this.rollStep=this.hero.action==='roll'
       this.hero.update(step,stick,target)
       if (this.hero.hits!==before) {
         this.strike(target,this.hero.charged?25:10)
         continue
       }
       for (const s of this.enemies) this.tickEnemy(s,step)
+      this.separate(step)
+      this.rollStep=false
       if (this.enemies.length && (!this.hp || !this.nearest())) {
         this.respawn+=step
         if (this.respawn>=1300) this.reset()
@@ -554,6 +592,21 @@ function loadImage(src,index) {
 async function play() {
   if (!ctx) throw new Error('Canvas를 지원하는 브라우저에서 열어 주세요.')
   const [map,atlas,jelly,slash,hit,peach] = await Promise.all(files.map(loadImage))
+  // Keep the sprite's original alpha, including translucent slime pixels.
+  function silhouette(sheet) {
+    if (!sheet) return null
+    const white=document.createElement('canvas')
+    white.width=sheet.width
+    white.height=sheet.height
+    const mask=white.getContext('2d')
+    mask.drawImage(sheet,0,0)
+    mask.globalCompositeOperation='source-in'
+    mask.fillStyle='#fff'
+    mask.fillRect(0,0,white.width,white.height)
+    return white
+  }
+  const whiteKnight=silhouette(atlas)
+  const whiteBlue=silhouette(jelly), whitePeach=silhouette(peach)
   ctx.imageSmoothingEnabled = false
   function effect(image,track,age,x,y,angle=0) {
     if (age<0) return
@@ -650,7 +703,8 @@ async function play() {
       const sx=Math.round(s.x), sy=Math.round(s.y)
       const shake=s.shake ? (Math.floor(s.shake/14)%2?2:-2) : 0
       shadow(sx,sy,s.motion==='jump' && frame>=2 && frame<=5?8:12)
-      ctx.drawImage(s.charger?peach:jelly,frame*cw,order.indexOf(s.motion)*ch,cw,ch,sx-ax+shake,sy-ay,cw,ch)
+      const sprite=s.charger ? (s.flash?whitePeach:peach) : (s.flash?whiteBlue:jelly)
+      ctx.drawImage(sprite,frame*cw,order.indexOf(s.motion)*ch,cw,ch,sx-ax+shake,sy-ay,cw,ch)
       if (!s.hp) return
       bar(sx-13,sy-37,24,s.hp/100,'#ff7565')
       if (arena.attackProgress(s)!==null) {
@@ -660,7 +714,8 @@ async function play() {
         ctx.fillText('!',sx,sy-39)
       }
     }
-    for (const s of arena.enemies) if (Math.round(s.y)<=y) enemy(s)
+    const ordered=arena.enemies.slice().sort((a,b)=>a.y-b.y)
+    for (const s of ordered) if (Math.round(s.y)<=y) enemy(s)
     shadow(x,y,8)
     if (charge>0) {
       ctx.beginPath()
@@ -671,9 +726,9 @@ async function play() {
     }
     const row = meta.action_order.indexOf(hero.action)*8 + direction(Math.cos(hero.angle),Math.sin(hero.angle))
     const recoil=arena.hurt>240 && arena.stop ? (Math.floor(arena.stop/14)%2?2:-2) : 0
-    ctx.drawImage(atlas,hero.frame*24,row*24,24,24,x-12+recoil,y-22,24,24)
+    ctx.drawImage(hero.flash?whiteKnight:atlas,hero.frame*24,row*24,24,24,x-12+recoil,y-22,24,24)
     bar(x-10,y-29,18,arena.hp/100,arena.hurt?'#ff9571':'#88ef89')
-    for (const s of arena.enemies) if (Math.round(s.y)>y) enemy(s)
+    for (const s of ordered) if (Math.round(s.y)>y) enemy(s)
     if (hero.action === 'slash') {
       // Keep the windup visible at game speed and finish the trail before the next swing.
       const delta=hero.elapsed-hero.impact
