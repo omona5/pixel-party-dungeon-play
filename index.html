@@ -93,7 +93,33 @@ function pixelCamera(hero,view) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = {pixelViewport,pixelCamera,meadow}
+const shakeSettings = {
+  third: {strength:1, duration:60},
+  strong: {strength:2, duration:90},
+  hurt: {strength:2, duration:100}
+}
+
+class CameraShake {
+  start(kind,angle,now) {
+    const settings = shakeSettings[kind]
+    if (!settings) return
+    // Replace the previous impulse instead of adding the offsets together.
+    this.impulse = {...settings,angle,start:now}
+  }
+  offset(now) {
+    if (!this.impulse) return {dx:0,dy:0}
+    const {strength,duration,angle,start} = this.impulse
+    const t = (now-start)/duration
+    if (t>=1) {
+      this.impulse = null
+      return {dx:0,dy:0}
+    }
+    const distance = strength*(1-t*t)*Math.cos(3*Math.PI*t)
+    return {dx:Math.round(distance*Math.cos(angle)),dy:Math.round(distance*Math.sin(angle))}
+  }
+}
+
+if (typeof module !== 'undefined') module.exports = {pixelViewport,pixelCamera,meadow,CameraShake}
 
 'use strict'
 
@@ -418,6 +444,7 @@ class Arena {
     this.hurt = 300
     this.stop = 45
     s.connected = true
+    this.onHurt?.(s.path ? s.path.angle : Math.atan2(this.hero.y-s.y,this.hero.x-s.x))
   }
   tickRush(s,dt) {
     const p=s.path
@@ -561,13 +588,17 @@ soundButton.onclick = () => {
   try { localStorage.setItem('mini24-sfx',soundEnabled?'on':'off') } catch {}
 }
 hero.onSwing = () => playSound('sword_swing')
+const shake = new CameraShake()
+let frameTime = 0
+arena.onHurt = angle => shake.start('hurt',angle,frameTime)
 arena.onImpact = (pulse, killed) => {
+  shake.start(pulse,hero.angle,frameTime)
   playSound(pulse==='hit' ? 'hit_normal' : 'hit_heavy')
   playSound(killed ? 'slime_death' : 'slime_hurt',0.62)
 }
 const reaction = document.querySelector('#reaction')
 document.querySelector('nav').hidden = !meta.slime
-document.querySelector('#reset').onclick = () => { clearInput(); arena.reset() }
+document.querySelector('#reset').onclick = () => { clearInput(); arena.reset(); shake.impulse = null }
 let stick, pointer
 const vibeMode = document.querySelector('#vibeMode')
 const vibeResult = document.querySelector('#vibeResult')
@@ -736,6 +767,7 @@ async function play() {
   const gameSpeed = 0.9
   let last = performance.now()
   function draw(now) {
+    frameTime = now
     const dt = clamp(now-last,0,60)
     const hitsBefore = hero.hits
     arena.update(dt*gameSpeed,stick)
@@ -748,7 +780,11 @@ async function play() {
       pendingSize = null
     }
     const {x,y,left,top} = pixelCamera(hero,view)
-    ctx.setTransform(1,0,0,1,-left,-top)
+    const {dx,dy} = shake.offset(now)
+    ctx.setTransform(1,0,0,1,dx-left,dy-top)
+    // Back exposed edges with the stationary forest when the full map is visible.
+    if (left<dx || top<dy || left-dx+view.cols>map.width || top-dy+view.rows>map.height)
+      ctx.drawImage(map,-dx,-dy)
     ctx.drawImage(map,0,0)
     for (const s of arena.enemies) {
       const progress = arena.attackProgress(s)
