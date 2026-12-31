@@ -662,11 +662,13 @@ async function play() {
   const trail=meta.vfx['slash-SE']
   const lead=meta.vfx.hit.start_ms-trail.start_ms
   const tail=trail.frame_ms.reduce((a,b)=>a+b)-lead
+  // Scale simulation time only. Gestures and vibration use real milliseconds.
+  const gameSpeed = 0.9
   let last = performance.now()
   function draw(now) {
     const dt = clamp(now-last,0,60)
     const hitsBefore = hero.hits
-    arena.update(dt,stick)
+    arena.update(dt*gameSpeed,stick)
     if (hero.hits > hitsBefore) pulse(hero.lastHit.pulse)
     const charge = stick ? stick.charge(now) : 0
     if (charge===1) signalReady()
