@@ -18,7 +18,8 @@ b {color:#ffdb78}
 #stick::after {width:36px;height:36px;margin:-20px;border-radius:50%;background:#ffe59bcc;border:2px solid white;transform:translate(var(--x),var(--y))}
 
 nav[hidden]{display:none} nav {position:fixed;top:calc(max(16px,env(safe-area-inset-top)) + 48px);left:5%;display:flex;gap:5px}
-button {background:#173831;color:#fff8d5;border:1px solid #ffedaa70;border-radius:8px;font:600 12px system-ui;padding:8px 6px}
+button,select {background:#173831;color:#fff8d5;border:1px solid #ffedaa70;border-radius:8px;font:600 12px system-ui;padding:8px 6px}
+#vibeResult {position:absolute;top:calc(100% + 30px);left:0;width:max-content;max-width:80vw;background:#102824f5;border-radius:8px;padding:9px 12px;line-height:1.5;pointer-events:none}
 button {color:#ffdb78}
 #reaction {position:fixed;top:calc(max(16px,env(safe-area-inset-top)) + 90px);left:5%;pointer-events:none;text-shadow:0 1px 3px #000,0 1px 3px #000}
 @media(max-height:470px){header{display:none}nav{top:5px}#reaction{top:45px}footer{display:none}}
@@ -27,6 +28,13 @@ button {color:#ffdb78}
 <header><span><b>◆</b>　숲의 연습장</span><span id="status"></span></header>
 <nav>
 <button id="reset">위치 초기화</button>
+<select id="vibeMode" aria-label="게임 진동 길이">
+  <option value="short">진동 짧게</option>
+  <option value="long" selected>진동 길게</option>
+  <option value="off">진동 끄기</option>
+</select>
+<button id="testVibe">진동 테스트</button>
+<output id="vibeResult" hidden aria-live="polite"></output>
 </nav>
 <div id="reaction"></div>
 <footer><b>드래그</b> 이동　<b>튕기기</b> 구르기　<b>탭</b> 베기　<b>꾹</b> 강공격</footer>
@@ -422,14 +430,49 @@ const reaction = document.querySelector('#reaction')
 document.querySelector('nav').hidden = !meta.slime
 document.querySelector('#reset').onclick = () => { clearInput(); arena.reset() }
 let stick, pointer
-function vibrate(pattern) {
-  if (typeof navigator.vibrate !== 'function') return
-  try { navigator.vibrate(pattern) } catch { /* Haptics are optional. */ }
+const vibeMode = document.querySelector('#vibeMode')
+const vibeResult = document.querySelector('#vibeResult')
+let resultTimer
+try {
+  const saved = localStorage.getItem('mini24-vibration')
+  if (['short','long','off'].includes(saved)) vibeMode.value = saved
+} catch {}
+function reportVibration(message) {
+  clearTimeout(resultTimer)
+  vibeResult.textContent = message
+  vibeResult.hidden = false
+  resultTimer = setTimeout(()=>{vibeResult.hidden=true},6000)
 }
-function signalReady() {
-  if (stick.signaled) return
-  stick.signaled = true
-  vibrate([20,35,20])
+function vibrate(pattern) {
+  if (typeof navigator.vibrate !== 'function') return 'unsupported'
+  try { return navigator.vibrate(pattern) ? 'accepted' : 'declined' }
+  catch { return 'error' }
+}
+const feedback = {
+  short:{hit:15,strong:30,ready:[20,35,20]},
+  long:{hit:45,strong:85,ready:[50,55,50]}
+}
+function pulse(kind) {
+  const patterns = feedback[vibeMode.value]
+  return patterns ? vibrate(patterns[kind]) : 'off'
+}
+vibeMode.onchange = () => {
+  try { localStorage.setItem('mini24-vibration',vibeMode.value) } catch {}
+  if (vibeMode.value==='off') vibrate(0)
+  vibeResult.hidden=true
+}
+document.querySelector('#testVibe').onclick = () => {
+  const result = vibrate(200)
+  reportVibration({
+    unsupported:'이 브라우저에서는 진동 기능을 사용할 수 없습니다.',
+    declined:'브라우저가 진동 요청을 거절했습니다. Chrome에서도 테스트해 보세요.',
+    error:'진동 호출 오류가 발생했습니다. 브라우저 설정을 확인해 주세요.',
+    accepted:vibeMode.value==='off' ? '테스트 요청 접수 · 게임 진동은 꺼져 있습니다.' :
+      '진동 요청 접수 · 안 울리면 무음, 방해 금지, 시스템 진동 설정을 확인하세요.'
+  }[result])
+}
+function signalReady(releasing=false) {
+  if (!stick.signal || (releasing && stick.signal==='declined')) stick.signal=pulse('ready')
 }
 function clearInput() {
   stick = pointer = null
@@ -458,7 +501,7 @@ canvas.onpointermove = move
 canvas.onpointerup = e => {
   if (pointer !== e.pointerId) return
   const command = stick.release(e.clientX,e.clientY,e.timeStamp)
-  if (command && command.charged) signalReady()
+  if (command && command.charged) signalReady(true)
   hero.start(command,arena.nearest())
   stick = pointer = null
   pad.hidden = true
@@ -531,7 +574,7 @@ async function play() {
     const dt = clamp(now-last,0,60)
     const hitsBefore = hero.hits
     arena.update(dt,stick)
-    if (hero.hits > hitsBefore) vibrate(hero.charged ? 30 : 15)
+    if (hero.hits > hitsBefore) pulse(hero.charged ? 'strong' : 'hit')
     const charge = stick ? stick.charge(now) : 0
     if (charge===1) signalReady()
     last = now
