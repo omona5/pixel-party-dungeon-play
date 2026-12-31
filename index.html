@@ -29,7 +29,7 @@ button {color:#ffdb78}
 <button id="reset">위치 초기화</button>
 </nav>
 <div id="reaction"></div>
-<footer><b>드래그</b> 이동　 <b>튕기기</b> 구르기　 <b>연속 탭</b> 베기</footer>
+<footer><b>드래그</b> 이동　<b>튕기기</b> 구르기　<b>탭</b> 베기　<b>꾹</b> 강공격</footer>
 <div hidden id="stick"></div>
 <div id="startup">이 화면이 계속 보이면 파일 미리보기에서 게임을 실행할 수 없습니다. PC에서 phone.cmd를 실행하고 표시된 주소를 같은 Wi-Fi의 Safari 또는 Chrome으로 열어 주세요.</div>
 <script>
@@ -48,6 +48,7 @@ const clamp = (n, min, max) => Math.max(min, Math.min(max, n))
 const direction = (x, y) => (Math.round(Math.atan2(x, y) * 4 / Math.PI) + 8) % 8
 
 // CSS pixels keep gesture thresholds independent of the game's integer zoom.
+const chargeStart = 250, chargeReady = 600
 class Stick {
   constructor(x, y, time) {
     this.x = x
@@ -73,8 +74,12 @@ class Stick {
     this.samples.push({x, y, time})
     while (time - this.samples[0].time > 120) this.samples.shift()
   }
+  charge(time) {
+    return this.max>=12 ? 0 : clamp((time-this.start-chargeStart)/(chargeReady-chargeStart),0,1)
+  }
   release(x, y, time) {
     this.move(x, y, time)
+    if (this.charge(time)===1) return {name:'slash',charged:true}
     if (this.max < 12 && time - this.start <= 260) return {name:'slash'}
     // Also allow a flick at the end of a sustained drag.
     const first = this.samples[0]
@@ -118,12 +123,14 @@ class Knight {
       return
     }
     this.approach = 0
+    this.charged = command.name==='slash' && !!command.charged
+    this.reach = this.charged ? slashRange*1.5 : slashRange
     if (command.name === 'roll') this.angle = command.angle
     else if (target) {
       const dx = target.x-this.x, dy = target.y-this.y
       const gap = Math.hypot(dx,dy)
       if (gap > 0) this.angle = Math.atan2(dy,dx)
-      if (gap > slashRange) this.approach = Math.min(slashStep,gap-slashRange+2)
+      if (gap > this.reach) this.approach = Math.min(slashStep,gap-this.reach+2)
     }
     this.setAction(command.name)
   }
@@ -160,7 +167,7 @@ class Knight {
       }
       const dx = target.x-this.x, dy = target.y-this.y
       const distance = Math.hypot(dx,dy)
-      if (before < impact && this.elapsed >= impact && distance <= slashRange + 1e-8 &&
+      if (before < impact && this.elapsed >= impact && distance <= this.reach + 1e-8 &&
           dx*Math.cos(this.angle)+dy*Math.sin(this.angle) >= distance*0.4) {
         this.hits++
       }
@@ -248,10 +255,10 @@ class Arena {
     const index = times.findIndex(ms=>(t-=ms)<0)
     return index < 0 ? times.length-1 : index
   }
-  strike(s) {
+  strike(s,amount=10) {
     this.stop = s.shake = 44
-    s.hp = Math.max(0,s.hp-10)
-    this.effects.push({x:s.x,y:s.y-18,age:0,amount:10})
+    s.hp = Math.max(0,s.hp-amount)
+    this.effects.push({x:s.x,y:s.y-18,age:0,amount})
     if (!s.hp) {
       s.path = null
       s.stun = s.knockback = s.labelTime = 0
@@ -365,7 +372,7 @@ class Arena {
       const target=this.nearest(), before=this.hero.hits
       this.hero.update(step,stick,target)
       if (this.hero.hits!==before) {
-        this.strike(target)
+        this.strike(target,this.hero.charged?25:10)
         continue
       }
       for (const s of this.enemies) this.tickEnemy(s,step)
@@ -415,6 +422,15 @@ const reaction = document.querySelector('#reaction')
 document.querySelector('nav').hidden = !meta.slime
 document.querySelector('#reset').onclick = () => { clearInput(); arena.reset() }
 let stick, pointer
+function vibrate(pattern) {
+  if (typeof navigator.vibrate !== 'function') return
+  try { navigator.vibrate(pattern) } catch { /* Haptics are optional. */ }
+}
+function signalReady() {
+  if (stick.signaled) return
+  stick.signaled = true
+  vibrate([20,35,20])
+}
 function clearInput() {
   stick = pointer = null
   pad.hidden = true
@@ -441,7 +457,9 @@ canvas.onpointerdown = e => {
 canvas.onpointermove = move
 canvas.onpointerup = e => {
   if (pointer !== e.pointerId) return
-  hero.start(stick.release(e.clientX,e.clientY,e.timeStamp),arena.nearest())
+  const command = stick.release(e.clientX,e.clientY,e.timeStamp)
+  if (command && command.charged) signalReady()
+  hero.start(command,arena.nearest())
   stick = pointer = null
   pad.hidden = true
 }
@@ -513,9 +531,9 @@ async function play() {
     const dt = clamp(now-last,0,60)
     const hitsBefore = hero.hits
     arena.update(dt,stick)
-    if (hero.hits > hitsBefore && typeof navigator.vibrate === 'function') {
-      try { navigator.vibrate(15) } catch { /* Browser settings can block haptics. */ }
-    }
+    if (hero.hits > hitsBefore) vibrate(hero.charged ? 30 : 15)
+    const charge = stick ? stick.charge(now) : 0
+    if (charge===1) signalReady()
     last = now
     if (pendingSize || density!==(window.devicePixelRatio || 1)) {
       resize(pendingSize)
@@ -601,6 +619,13 @@ async function play() {
     }
     for (const s of arena.enemies) if (Math.round(s.y)<=y) enemy(s)
     shadow(x,y,8)
+    if (charge>0) {
+      ctx.beginPath()
+      ctx.arc(x,y-11,16,-Math.PI/2,Math.PI*(2*charge-0.5))
+      ctx.lineWidth=charge===1?2:1
+      ctx.strokeStyle=charge===1?'#fffbd0':'#ffbd42'
+      ctx.stroke()
+    }
     const row = meta.action_order.indexOf(hero.action)*8 + direction(Math.cos(hero.angle),Math.sin(hero.angle))
     const recoil=arena.hurt>240 && arena.stop ? (Math.floor(arena.stop/14)%2?2:-2) : 0
     ctx.drawImage(atlas,hero.frame*24,row*24,24,24,x-12+recoil,y-22,24,24)
@@ -610,7 +635,12 @@ async function play() {
       // Keep the windup visible at game speed and finish the trail before the next swing.
       const delta=hero.elapsed-hero.impact
       const age=lead+(delta<0 ? delta/slashSpeed : delta*tail/(hero.duration-hero.impact))
-      effect(slash,trail,age,x,y-10,hero.angle-Math.PI/4)
+      const size=hero.charged?1.5:1
+      ctx.save()
+      ctx.translate(x,y-10)
+      ctx.scale(size,size)
+      effect(slash,trail,age,0,0,hero.angle-Math.PI/4)
+      ctx.restore()
     }
     for (const fx of arena.effects) {
       const u=fx.age/460
@@ -630,7 +660,8 @@ async function play() {
       arena.enemies.some(s=>s.path && arena.attackProgress(s)!==null) ? '돌진 주의!' :
       arena.enemies.some(s=>arena.attackProgress(s)!==null) ? '슬라임 공격!' : ''
     if (reaction.textContent!==message) reaction.textContent=message
-    const text = names[hero.action] + '　명중 '+hero.hits
+    const action = charge===1?'차지 완료':charge>0?'차지 중':hero.action==='slash' && hero.charged?'강공격':names[hero.action]
+    const text = action + '　명중 '+hero.hits
     if (hud.textContent !== text) hud.textContent = text
     requestAnimationFrame(draw)
   }
